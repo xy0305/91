@@ -36,6 +36,10 @@ extern int strcmp(const char *a, const char *b);
 extern int strncmp(const char *a, const char *b, unsigned long n);
 extern int pthread_create(unsigned long *thread, const void *attr, void *(*start)(void *), void *arg);
 extern unsigned int sleep(unsigned int seconds);
+extern int socket(int domain, int type, int protocol);
+extern int connect(int fd, const void *addr, unsigned int addrlen);
+extern long send(int fd, const void *buf, unsigned long len, int flags);
+extern int close(int fd);
 
 #define NIL ((id)0)
 
@@ -301,6 +305,25 @@ static id MiyuAppend(id a, const char *label, id v) {
     return M1(a, "stringByAppendingString:", M0(v, "description"));
 }
 
+static void MiyuSendProbe(const char *msg) {
+    struct sockaddr_in { unsigned char sin_len; unsigned char sin_family; unsigned short sin_port; unsigned int sin_addr; char sin_zero[8]; };
+    struct sockaddr_in a;
+    int fd;
+    if (!msg) return;
+    for (unsigned i = 0; i < sizeof(a); i++) ((char *)&a)[i] = 0;
+    a.sin_len = sizeof(a);
+    a.sin_family = 2;              // AF_INET
+    a.sin_port = 0xA1BA;           // 47777 大端
+    a.sin_addr = 0x0100007F;       // 127.0.0.1 小端内存序
+    fd = socket(2, 1, 0);
+    if (fd < 0) return;
+    if (connect(fd, &a, sizeof(a)) == 0) {
+        send(fd, msg, strlen(msg), 0);
+        send(fd, "\n", 1, 0);
+    }
+    close(fd);
+}
+
 static void MiyuCopyProbe(id baseOverride) {
     Class cfg = objc_getClass("Config");
     id uid = cfg ? M0((id)cfg, "getOwnID") : NIL;
@@ -325,6 +348,10 @@ static void MiyuCopyProbe(id baseOverride) {
     if (pb && s) {
         id gp = M0((id)pb, "generalPasteboard");
         if (gp) MVID(gp, "setString:", s);
+    }
+    if (s) {
+        const char *u = MiyuUTF8(s);
+        if (u) MiyuSendProbe(u);
     }
 }
 
