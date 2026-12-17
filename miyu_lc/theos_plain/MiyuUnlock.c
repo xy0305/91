@@ -283,6 +283,56 @@ static void MiyuHookClass(Class cls, const char *name, IMP repl) {
     method_setImplementation(m, repl);
 }
 
+
+// ---------------------------------------------------------------- 6.5 诊断探针：把 uid/token/本地接口地址写入系统剪贴板
+static IMP s_origSetLiveuser = 0;
+
+static id MiyuNS(const char *s) {
+    Class nss = objc_getClass("NSString");
+    if (!s || !nss) return NIL;
+    return MC((id)nss, "stringWithUTF8String:", s);
+}
+
+static id MiyuAppend(id a, const char *label, id v) {
+    if (!a) return a;
+    a = M1(a, "stringByAppendingString:", MiyuNS(label));
+    if (!v) return a;
+    if (MiyuIsKind(v, "NSString")) return M1(a, "stringByAppendingString:", v);
+    return M1(a, "stringByAppendingString:", M0(v, "description"));
+}
+
+static void MiyuCopyProbe(id baseOverride) {
+    Class cfg = objc_getClass("Config");
+    id uid = cfg ? M0((id)cfg, "getOwnID") : NIL;
+    id tok = cfg ? M0((id)cfg, "getOwnToken") : NIL;
+    Class la = objc_getClass("LocalApi");
+    id lai = la ? M0((id)la, "shareInstance") : NIL;
+    id liveuser = baseOverride ? baseOverride : (lai ? M0(lai, "liveuser") : NIL);
+    id user = lai ? M0(lai, "user") : NIL;
+    id livews = lai ? M0(lai, "livews_v2") : NIL;
+    Class dt = objc_getClass("DesTool");
+    id dev = dt ? M0((id)dt, "deviceId") : NIL;
+
+    id s = MiyuNS("MIYU_PROBE");
+    s = MiyuAppend(s, "\nuid=", uid);
+    s = MiyuAppend(s, "\ntoken=", tok);
+    s = MiyuAppend(s, "\nliveuser=", liveuser);
+    s = MiyuAppend(s, "\nuser=", user);
+    s = MiyuAppend(s, "\nlivews=", livews);
+    s = MiyuAppend(s, "\ndeviceId=", dev);
+
+    Class pb = objc_getClass("UIPasteboard");
+    if (pb && s) {
+        id gp = M0((id)pb, "generalPasteboard");
+        if (gp) MVID(gp, "setString:", s);
+    }
+}
+
+static void MiyuSetLiveuserHook(id self, SEL _cmd, id v) {
+    if (s_origSetLiveuser) ((void (*)(id, SEL, id))s_origSetLiveuser)(self, _cmd, v);
+    MiyuCopyProbe(v);
+}
+
 static void MiyuInstall(void) {
     Class c;
 
@@ -440,6 +490,12 @@ static void MiyuInstall(void) {
         MiyuHookClass(c, "potentialCSObject", (IMP)MiyuReturnLLZeroQ);
     }
 
+    // ---------- 6.6 诊断：捕获真实 liveuser 地址与 uid/token
+    c = objc_getClass("LocalApi");
+    if (c) {
+        MiyuHookInstance(c, "setLiveuser:", (IMP)MiyuSetLiveuserHook, &s_origSetLiveuser);
+    }
+
     // 动态数据模型 getter 兜底：即使上面漏掉某条赋值，序列化时也是干净值
     c = objc_getClass("NTESCSNGDynamicDataModel");
     if (c) {
@@ -468,6 +524,7 @@ static void *MiyuReinstallThread(void *arg) {
     for (int i = 0; i < 8; i++) {
         sleep(1);
         MiyuInstall();
+        if (i == 2) MiyuCopyProbe(NIL);
     }
     return 0;
 }
