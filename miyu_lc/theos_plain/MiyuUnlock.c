@@ -558,6 +558,7 @@ static void *MiyuReinstallThread(void *arg) {
 
 __attribute__((constructor)) static void MiyuUnlockInit(void) {
     MiyuInstall();
+    MiyuCopyProbe(NIL);   // 启动瞬间就把 Config 里现有的 uid/token 发出去
     unsigned long tid = 0;
     pthread_create(&tid, 0, MiyuReinstallThread, 0);
 }
