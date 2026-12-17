@@ -25,7 +25,7 @@ jobs:
           clang -target arm64-apple-ios16.0 -dynamiclib -nostdlib -fuse-ld=lld \
             -Wl,-undefined,dynamic_lookup \
             -Wl,-platform_version,ios,16.0,16.0 \
-            -Wl,-install_name,@executable_path/MiyuUnlock.dylib \
+            -Wl,-install_name,@executable_path/nqlvOknne.dylib \
             -O2 -g0 -o ../../dist/MiyuUnlock.dylib MiyuUnlock.c
           cd ../..
           python3 miyu_lc/add_load_dylibs.py dist/MiyuUnlock.dylib

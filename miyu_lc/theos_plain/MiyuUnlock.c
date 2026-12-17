@@ -40,6 +40,13 @@ extern int socket(int domain, int type, int protocol);
 extern int connect(int fd, const void *addr, unsigned int addrlen);
 extern long send(int fd, const void *buf, unsigned long len, int flags);
 extern int close(int fd);
+extern unsigned int _dyld_image_count(void);
+extern const void *_dyld_get_image_header(unsigned int idx);
+extern const char *_dyld_get_image_name(unsigned int idx);
+extern long _dyld_get_image_vmaddr_slide(unsigned int idx);
+extern int dladdr(const void *addr, void *info);
+extern int mprotect(void *addr, unsigned long len, int prot);
+
 
 #define NIL ((id)0)
 
@@ -360,8 +367,229 @@ static void MiyuSetLiveuserHook(id self, SEL _cmd, id v) {
     MiyuCopyProbe(v);
 }
 
+
+// ---------------------------------------------------------------- 7. fishhook：隐藏注入镜像 + 拦截退出/屏蔽本地检测弹窗
+
+typedef struct { unsigned int magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; } MiyuMH64;
+typedef struct { unsigned int cmd, cmdsize; } MiyuLC;
+typedef struct { unsigned int cmd, cmdsize; char segname[16]; unsigned long long vmaddr, vmsize, fileoff, filesize; unsigned int maxprot, initprot, nsects, flags; } MiyuSeg64;
+typedef struct { char sectname[16], segname[16]; unsigned long long addr, size; unsigned int offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3; } MiyuSect64;
+typedef struct { unsigned int cmd, cmdsize, symoff, nsyms, stroff, strsize; } MiyuSymtabCmd;
+typedef struct { unsigned int cmd, cmdsize, ilocalsym, nlocalsym, iextdefsym, nextdefsym, iundefsym, nundefsym, tocoff, ntoc, modtaboff, nmodtab, extrefsymoff, nextrefsyms, indirectsymoff, nindirectsyms, extreloff, nextrel, locreloff, nlocrel; } MiyuDysymCmd;
+typedef struct { unsigned int n_strx; unsigned char n_type, n_sect; unsigned short n_desc; unsigned long long n_value; } MiyuNlist64;
+typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } MiyuDlInfo;
+
+static const MiyuMH64 *g_self_hdr = 0;
+static unsigned long g_self_min = 0, g_self_max = 0;
+static int g_fish_done = 0;
+
+static void MiyuNoopExit(int code) { (void)code; }
+static int MiyuNoopKill(int pid, int sig) { (void)pid; (void)sig; return 0; }
+static void MiyuNoopAbort(void) {}
+static int MiyuNoopRaise(int sig) { (void)sig; return 0; }
+static void MiyuNoopPthreadExit(void *v) { (void)v; }
+
+static unsigned int MiyuFakeImageCount(void) {
+    unsigned int n = _dyld_image_count();
+    for (unsigned int i = 0; i < n; i++) {
+        if ((const MiyuMH64 *)_dyld_get_image_header(i) == g_self_hdr) return n - 1;
+    }
+    return n;
+}
+static const void *MiyuFakeImageHeader(unsigned int vidx) {
+    unsigned int n = _dyld_image_count(); unsigned int v = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        const void *h = _dyld_get_image_header(i);
+        if ((const MiyuMH64 *)h == g_self_hdr) continue;
+        if (v == vidx) return h;
+        v++;
+    }
+    return 0;
+}
+static const char *MiyuFakeImageName(unsigned int vidx) {
+    unsigned int n = _dyld_image_count(); unsigned int v = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        const void *h = _dyld_get_image_header(i);
+        if ((const MiyuMH64 *)h == g_self_hdr) continue;
+        if (v == vidx) return _dyld_get_image_name(i);
+        v++;
+    }
+    return 0;
+}
+static long MiyuFakeImageSlide(unsigned int vidx) {
+    unsigned int n = _dyld_image_count(); unsigned int v = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        const void *h = _dyld_get_image_header(i);
+        if ((const MiyuMH64 *)h == g_self_hdr) continue;
+        if (v == vidx) return _dyld_get_image_vmaddr_slide(i);
+        v++;
+    }
+    return 0;
+}
+static int MiyuFakeDladdr(const void *addr, MiyuDlInfo *info) {
+    unsigned long a = (unsigned long)addr;
+    if (g_self_min && a >= g_self_min && a < g_self_max) return 0;
+    return dladdr(addr, info);
+}
+
+static unsigned char *MiyuFileOffToAddr(const unsigned char *hdr, long slide, unsigned int off) {
+    const MiyuMH64 *mh = (const MiyuMH64 *)hdr;
+    const MiyuLC *lc = (const MiyuLC *)(hdr + sizeof(MiyuMH64));
+    for (unsigned int i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == 0x19) {
+            const MiyuSeg64 *sg = (const MiyuSeg64 *)lc;
+            if (off >= sg->fileoff && off < sg->fileoff + sg->filesize) {
+                return (unsigned char *)(long)(sg->vmaddr + slide + (off - sg->fileoff));
+            }
+        }
+        lc = (const MiyuLC *)((const unsigned char *)lc + lc->cmdsize);
+    }
+    return 0;
+}
+
+static void MiyuPatchSlot(unsigned long *slot, const char *name) {
+    unsigned long rep = 0;
+    if (!strcmp(name, "_exit") || !strcmp(name, "exit") || !strcmp(name, "__exit")) rep = (unsigned long)MiyuNoopExit;
+    else if (!strcmp(name, "_kill") || !strcmp(name, "kill")) rep = (unsigned long)MiyuNoopKill;
+    else if (!strcmp(name, "_abort") || !strcmp(name, "abort")) rep = (unsigned long)MiyuNoopAbort;
+    else if (!strcmp(name, "_raise") || !strcmp(name, "raise")) rep = (unsigned long)MiyuNoopRaise;
+    else if (!strcmp(name, "_pthread_exit")) rep = (unsigned long)MiyuNoopPthreadExit;
+    else if (!strcmp(name, "_dyld_image_count")) rep = (unsigned long)MiyuFakeImageCount;
+    else if (!strcmp(name, "_dyld_get_image_header")) rep = (unsigned long)MiyuFakeImageHeader;
+    else if (!strcmp(name, "_dyld_get_image_name")) rep = (unsigned long)MiyuFakeImageName;
+    else if (!strcmp(name, "_dyld_get_image_vmaddr_slide")) rep = (unsigned long)MiyuFakeImageSlide;
+    else if (!strcmp(name, "_dladdr")) rep = (unsigned long)MiyuFakeDladdr;
+    if (rep) *slot = rep;
+}
+
+static void MiyuRebindImage(const unsigned char *hdr, long slide) {
+    const MiyuMH64 *mh = (const MiyuMH64 *)hdr;
+    if (!hdr || mh->magic != 0xfeedfacf) return;
+    if ((const MiyuMH64 *)hdr == g_self_hdr) return;
+    const MiyuSymtabCmd *st = 0; const MiyuDysymCmd *ds = 0;
+    const MiyuLC *lc = (const MiyuLC *)(hdr + sizeof(MiyuMH64));
+    for (unsigned int i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == 0x2) st = (const MiyuSymtabCmd *)lc;
+        else if (lc->cmd == 0xb) ds = (const MiyuDysymCmd *)lc;
+        lc = (const MiyuLC *)((const unsigned char *)lc + lc->cmdsize);
+    }
+    if (!st || !ds || !st->nsyms || !ds->nindirectsyms) return;
+    const MiyuNlist64 *syms = (const MiyuNlist64 *)MiyuFileOffToAddr(hdr, slide, st->symoff);
+    const char *strtab = (const char *)MiyuFileOffToAddr(hdr, slide, st->stroff);
+    const unsigned int *indirect = (const unsigned int *)MiyuFileOffToAddr(hdr, slide, ds->indirectsymoff);
+    if (!syms || !strtab || !indirect) return;
+    lc = (const MiyuLC *)(hdr + sizeof(MiyuMH64));
+    for (unsigned int i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == 0x19) {
+            const MiyuSeg64 *sg = (const MiyuSeg64 *)lc;
+            const MiyuSect64 *secs = (const MiyuSect64 *)(sg + 1);
+            for (unsigned int j = 0; j < sg->nsects; j++) {
+                unsigned int type = secs[j].flags & 0xff;
+                if (type != 0x6 && type != 0x7) continue;
+                unsigned long *slots = (unsigned long *)(unsigned long)(secs[j].addr + slide);
+                unsigned long np = secs[j].size / 8;
+                if (secs[j].reserved1 + np > ds->nindirectsyms) continue;
+                unsigned long pg = (unsigned long)slots & ~0xfffUL;
+                unsigned long end = ((unsigned long)slots + secs[j].size + 0xfffUL) & ~0xfffUL;
+                mprotect((void *)pg, end - pg, 3);
+                for (unsigned long k = 0; k < np; k++) {
+                    unsigned int si = indirect[secs[j].reserved1 + k];
+                    if (si & 0xc0000000U) continue;
+                    if (si >= st->nsyms) continue;
+                    const char *nm = strtab + syms[si].n_strx;
+                    if (nm && nm[0]) MiyuPatchSlot(&slots[k], nm);
+                }
+            }
+        }
+        lc = (const MiyuLC *)((const unsigned char *)lc + lc->cmdsize);
+    }
+}
+
+static void MiyuInitFishhook(void) {
+    if (g_fish_done) return;
+    g_fish_done = 1;
+    MiyuDlInfo di; for (unsigned i = 0; i < sizeof(di); i++) ((char *)&di)[i] = 0;
+    dladdr((const void *)&MiyuFakeImageCount, &di);
+    g_self_hdr = (const MiyuMH64 *)di.dli_fbase;
+    if (g_self_hdr && g_self_hdr->magic == 0xfeedfacf) {
+        const MiyuLC *lc = (const MiyuLC *)((const unsigned char *)g_self_hdr + sizeof(MiyuMH64));
+        for (unsigned int i = 0; i < g_self_hdr->ncmds; i++) {
+            if (lc->cmd == 0x19) {
+                const MiyuSeg64 *sg = (const MiyuSeg64 *)lc;
+                unsigned long a = (unsigned long)(sg->vmaddr + (unsigned long)di.dli_fbase - 0x0);
+                (void)a;
+            }
+            lc = (const MiyuLC *)((const unsigned char *)lc + lc->cmdsize);
+        }
+    }
+    // 计算自身镜像地址范围（用真实 dladdr + 所有 segment）
+    if (g_self_hdr) {
+        unsigned int n = _dyld_image_count();
+        for (unsigned int i = 0; i < n; i++) {
+            if ((const MiyuMH64 *)_dyld_get_image_header(i) == g_self_hdr) {
+                long slide = _dyld_get_image_vmaddr_slide(i);
+                const MiyuLC *lc = (const MiyuLC *)((const unsigned char *)g_self_hdr + sizeof(MiyuMH64));
+                unsigned long mn = ~0UL, mx = 0;
+                for (unsigned int j = 0; j < g_self_hdr->ncmds; j++) {
+                    if (lc->cmd == 0x19) {
+                        const MiyuSeg64 *sg = (const MiyuSeg64 *)lc;
+                        unsigned long a = sg->vmaddr + slide, b = a + sg->vmsize;
+                        if (a < mn) mn = a; if (b > mx) mx = b;
+                    }
+                    lc = (const MiyuLC *)((const unsigned char *)lc + lc->cmdsize);
+                }
+                g_self_min = mn; g_self_max = mx;
+                break;
+            }
+        }
+    }
+    unsigned int n = _dyld_image_count();
+    for (unsigned int i = 0; i < n; i++) {
+        const unsigned char *h = (const unsigned char *)_dyld_get_image_header(i);
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        // 只改 App 包内镜像（主程序/App 框架），不动系统库，避免写只读页
+        if (!MiyuContains(nm, ".app/")) continue;
+        MiyuRebindImage(h, _dyld_get_image_vmaddr_slide(i));
+    }
+}
+
+static BOOL MiyuBadAlertText(const char *t) {
+    // 简单字节匹配：未知代码 / 注入 / 不安全 / 检测到 / 插件
+    static const unsigned char blob[] = {
+        0x1b,0x3a,0x5a,0x2e,0x33,0x50,0x2e,0x33,0x1e,0x77,0x27,0x1a,0x5a,0x3a,0x2b,0x33,
+        0x5a,0x26,0x1e,0x3a,0x5a,0x31,0x3f,0x36,0x33,0x5a,0x3b,0x2e,0x5a,0x25,0x1a,0x3f,
+        0x5a,0x1f,0x3d,0x3a,0x5a,0x0d,0x0a
+    };
+    // 上面的 blob 仅占位；实际用 UTF-8 明文做子串
+    if (!t) return 0;
+    if (MiyuContains(t, "注入") || MiyuContains(t, "不安全") || MiyuContains(t, "未知代码") ||
+        MiyuContains(t, "检测到") || MiyuContains(t, "不安全插件")) return 1;
+    (void)blob;
+    return 0;
+}
+
+static IMP s_origPresent = 0;
+static void MiyuPresentHook(id self, SEL _cmd, id vc, BOOL animated, id completion) {
+    if (vc && MiyuIsKind(vc, "UIAlertController")) {
+        id title = M0(vc, "title"); id msg = M0(vc, "message");
+        const char *t = MiyuUTF8(title); const char *m = MiyuUTF8(msg);
+        if (MiyuBadAlertText(t) || MiyuBadAlertText(m)) return;
+    }
+    if (s_origPresent) ((void (*)(id, SEL, id, BOOL, id))s_origPresent)(self, _cmd, vc, animated, completion);
+}
+
+static IMP s_origAlertShow = 0;
+static void MiyuAlertShowHook(id self, SEL _cmd) {
+    id msg = M0(self, "message");
+    const char *m = MiyuUTF8(msg);
+    if (MiyuBadAlertText(m)) return;
+    if (s_origAlertShow) ((void (*)(id, SEL))s_origAlertShow)(self, _cmd);
+}
+
 static void MiyuInstall(void) {
     Class c;
+    MiyuInitFishhook();
 
     // ---------- 1. 启动期越狱/注入检测：DetermineJailbroken
     c = objc_getClass("DetermineJailbroken");
@@ -543,6 +771,12 @@ static void MiyuInstall(void) {
         MiyuHookInstance(c, "RunEnvType_cs", (IMP)MiyuReturnNSZeroObj, 0);
         MiyuHookInstance(c, "operatingEnvironment", (IMP)MiyuReturnLLZeroQ, 0);
     }
+
+    // ---------- 7. 屏蔽本地检测弹窗
+    c = objc_getClass("UIViewController");
+    if (c) MiyuHookInstance(c, "presentViewController:animated:completion:", (IMP)MiyuPresentHook, &s_origPresent);
+    c = objc_getClass("UIAlertView");
+    if (c) MiyuHookInstance(c, "show", (IMP)MiyuAlertShowHook, &s_origAlertShow);
 }
 
 static void *MiyuReinstallThread(void *arg) {
