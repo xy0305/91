@@ -1,0 +1,53 @@
+name: build-miyu-unlock
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm file
+          clang --version
+          ls -l /usr/bin/ld64.lld || true
+
+      - name: cross build arm64 ios dylib
+        run: |
+          set -eux
+          mkdir -p dist
+          cd miyu_lc/theos_plain
+          clang -target arm64-apple-ios16.0 -dynamiclib -nostdlib -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,16.0,16.0 \
+            -Wl,-install_name,@executable_path/MiyuUnlock.dylib \
+            -O2 -g0 -o ../../dist/MiyuUnlock.dylib MiyuUnlock.c
+          cd ../..
+          python3 miyu_lc/add_load_dylibs.py dist/MiyuUnlock.dylib
+          ! grep -a -q 'frida' dist/MiyuUnlock.dylib
+          ! grep -a -q 'substrate' dist/MiyuUnlock.dylib
+          file dist/MiyuUnlock.dylib
+          llvm-objdump --macho --private-headers dist/MiyuUnlock.dylib | head -100 || true
+          llvm-objdump --macho --dylibs-used dist/MiyuUnlock.dylib || true
+
+      - name: ad-hoc sign (rcodesign)
+        run: |
+          set -eux
+          curl -sSL -o rc.tgz https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+          tar xzf rc.tgz
+          RC=$(find . -name rcodesign -type f | head -1)
+          chmod +x "$RC"
+          "$RC" --version
+          "$RC" sign dist/MiyuUnlock.dylib
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiyuUnlock-dylib
+          path: dist/MiyuUnlock.dylib
+          retention-days: 7
